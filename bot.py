@@ -295,6 +295,12 @@ MIN_WITHDRAW = 20000
 MAX_WITHDRAW = 10000
 DEFAULT_REFERRAL_REWARD = 10000   # thưởng mặc định / 1 lượt mời; admin mỗi bot tự đổi bằng /setref
 
+# Bot STK: hạn mức rút mặc định (admin mỗi bot STK tự đổi bằng /setminwd, /setmaxwd)
+DEFAULT_STK_MIN_WITHDRAW = MIN_WITHDRAW   # 20.000đ
+DEFAULT_STK_MAX_WITHDRAW = 5_000_000      # 5.000.000đ / 1 lệnh
+STK_ABS_MAX_WITHDRAW = 2_000_000_000      # trần an toàn
+STK_FLOW_TTL = 300                        # giây; quá hạn thì tự thoát bước nhập STK / số tiền rút
+
 # (số người, trong bao nhiêu giây, số giây khóa; None = khóa vĩnh viễn)
 # Luật xếp theo thứ tự ưu tiên, dính luật nào trước thì áp luật đó.
 FAST_INVITE_RULES = [
@@ -1361,6 +1367,44 @@ async def save_ref_reward(new_reward: int):
     cur_ctx().cfg["ref_reward"] = new_reward
 
 
+def cur_min_withdraw() -> int:
+    """Số tiền rút TỐI THIỂU của bot STK đang xử lý (admin đổi bằng /setminwd)."""
+    return int(cur_ctx().cfg.get("min_withdraw") or DEFAULT_STK_MIN_WITHDRAW)
+
+
+def cur_max_withdraw() -> int:
+    """Số tiền rút TỐI ĐA / 1 lệnh của bot STK đang xử lý (admin đổi bằng /setmaxwd)."""
+    return int(cur_ctx().cfg.get("max_withdraw") or DEFAULT_STK_MAX_WITHDRAW)
+
+
+async def load_withdraw_limits():
+    rows = await db_query(
+        "SELECT key, value FROM settings WHERE key IN ('min_withdraw','max_withdraw')",
+        fetchall=True,
+    ) or []
+    vals = {k: str(v) for k, v in rows}
+    cfg = cur_ctx().cfg
+    for key, default in (
+        ("min_withdraw", DEFAULT_STK_MIN_WITHDRAW),
+        ("max_withdraw", DEFAULT_STK_MAX_WITHDRAW),
+    ):
+        v = vals.get(key, "")
+        cfg[key] = int(v) if v.isdigit() and int(v) > 0 else default
+    if cfg["min_withdraw"] > cfg["max_withdraw"]:   # dữ liệu hỏng -> về mặc định
+        cfg["min_withdraw"] = DEFAULT_STK_MIN_WITHDRAW
+        cfg["max_withdraw"] = DEFAULT_STK_MAX_WITHDRAW
+
+
+async def save_withdraw_limit(key: str, value: int):
+    await db_query(
+        "INSERT INTO settings (key, value) VALUES (%s, %s) "
+        "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+        (key, str(value)),
+        commit=True,
+    )
+    cur_ctx().cfg[key] = value
+
+
 # ------------------------------------------------------------
 # LINK GAME / LINK NHẬP CODE (mỗi bot con tự sửa trong menu admin)
 # ------------------------------------------------------------
@@ -2142,6 +2186,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if not user or not chat:
         return
+    user_stk_state.pop(user.id, None)   # /start luôn thoát mọi bước nhập STK đang dở
     if chat.type != "private":
         await db_query(
             "INSERT INTO groups(chat_id) VALUES(%s) ON CONFLICT (chat_id) DO NOTHING",
@@ -2678,8 +2723,62 @@ def _make_vietqr_url(bank_code: str, account_number: str, amount: int, memo: str
     return f"https://img.vietqr.io/image/{bank}-{account}-compact2.png?{params}"
 
 
+def stk_cancel_markup() -> InlineKeyboardMarkup:
+    """Nút thoát hiển thị dưới mọi bước nhập STK / số tiền rút để không bị kẹt."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Thoát / Hủy", callback_data="stk_flow_cancel")]]
+    )
+
+
+def _stk_set_state(user_id: int, action: str):
+    user_stk_state[user_id] = {"action": action, "ts": time.time()}
+
+
+_STK_CANCEL_WORDS = {
+    "huy", "hủy", "thoat", "thoát", "cancel", "exit", "back", "quay lai", "quay lại",
+    "thoát / hủy", "thoat / huy",
+}
+
+
+def _stk_core_text(raw: str) -> str:
+    """Bỏ emoji / ký tự đầu dòng (❌, /, •...) để so khớp từ khóa."""
+    return re.sub(r"^[^\w]+", "", raw or "").strip()
+
+
+def _stk_is_cancel_text(raw: str) -> bool:
+    return _stk_core_text(raw).lower() in _STK_CANCEL_WORDS
+
+
+def _stk_is_menu_text(raw: str, user_id: int) -> bool:
+    """Người dùng bấm 1 nút menu khác -> tự thoát bước nhập, không bị coi là dữ liệu nhập."""
+    core = _stk_core_text(raw)
+    if core in MENU_BUTTON_TEXTS or (raw or "").strip() in MENU_BUTTON_TEXTS:
+        return True
+    return user_id in ADMIN_IDS and is_admin_kb_text(raw or "")
+
+
+def _fmt_tx_details(tx_type: str, details) -> str:
+    """Hiển thị gọn chi tiết giao dịch; lệnh rút STK không lộ JSON thô / số tài khoản đầy đủ."""
+    if tx_type != "Rút Tiền STK":
+        return str(details or "Không có")
+    try:
+        d = json.loads(details or "{}")
+    except Exception:
+        return "Không có"
+    parts = []
+    if d.get("bank_code") and d.get("account_number"):
+        parts.append(f"{d['bank_code']} {_mask_account_number(d['account_number'])}")
+    if d.get("transfer_memo"):
+        parts.append(f"ND: {d['transfer_memo']}")
+    if d.get("rejection_reason"):
+        parts.append(f"Lý do từ chối: {d['rejection_reason']}")
+    if d.get("note"):
+        parts.append(str(d["note"]))
+    return " | ".join(parts) or "Không có"
+
+
 async def prompt_stk_link(message, user_id: int):
-    user_stk_state[user_id] = {"action": "link"}
+    _stk_set_state(user_id, "link")
     await message.reply_text(
         f"{E['BANK']} <b>LIÊN KẾT TÀI KHOẢN NGÂN HÀNG</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -2688,9 +2787,10 @@ async def prompt_stk_link(message, user_id: int):
         "Ví dụ: <code>mb 57365 nguyen van a</code>\n"
         "Ví dụ khác: <code>vcb 0123456789 nguyen van a</code>\n\n"
         "Không cần nhập mã BIN. Bot tự nhận diện tên/mã ngân hàng để tạo QR. Số tài khoản tối đa 19 ký tự.\n"
-        "Hãy kiểm tra kỹ thông tin; bot không tự xác minh chủ tài khoản tại ngân hàng. Bạn có thể gửi lại để cập nhật.\n"
-        "Nhập <code>hủy</code> để thoát.",
+        "Hãy kiểm tra kỹ thông tin; bot không tự xác minh chủ tài khoản tại ngân hàng. Bạn có thể gửi lại để cập nhật.\n\n"
+        "Bấm <b>❌ Thoát / Hủy</b> hoặc gõ <code>hủy</code> (hay bấm nút menu khác) để thoát.",
         parse_mode="HTML",
+        reply_markup=stk_cancel_markup(),
     )
 
 
@@ -2739,6 +2839,7 @@ async def _create_stk_withdraw_order(user, amount: int, context, message):
             await message.reply_text(
                 f"{E['HOURGLASS']} Bạn đang có lệnh rút <b>#{pending[0]}</b> chờ admin duyệt. "
                 "Vui lòng đợi xử lý xong rồi tạo lệnh mới.", parse_mode="HTML",
+                reply_markup=_stk_wd_cancel_markup(pending[0]),
             )
             return
         logger.exception("Không tạo được lệnh rút STK cho user %s: %s", user.id, exc)
@@ -2815,6 +2916,12 @@ async def _create_stk_withdraw_order(user, amount: int, context, message):
     )
 
 
+def _stk_wd_cancel_markup(order_id) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"🗑 Hủy lệnh rút #{order_id}", callback_data=f"stk_flow_wdcancel_{order_id}")
+    ]])
+
+
 async def handle_stk_user_input(update: Update, context) -> bool:
     user = update.effective_user
     message = update.effective_message
@@ -2824,13 +2931,32 @@ async def handle_stk_user_input(update: Update, context) -> bool:
     if not state:
         return False
     raw = (message.text or "").strip()
-    if raw.lower() in {"huy", "hủy", "/cancel"}:
+
+    # 1) Thoát bằng chữ: hủy / thoát / cancel / ❌ Thoát / Hủy
+    if _stk_is_cancel_text(raw):
         user_stk_state.pop(user.id, None)
-        await message.reply_text("Đã hủy thao tác.", reply_markup=get_main_keyboard(user.id))
+        await message.reply_text("✅ Đã thoát thao tác.", reply_markup=get_main_keyboard(user.id))
         return True
 
+    # 2) Bấm nút menu khác -> tự thoát bước nhập và để menu xử lý bình thường (không bị kẹt)
+    if _stk_is_menu_text(raw, user.id):
+        user_stk_state.pop(user.id, None)
+        return False
+
+    # 3) Quá hạn -> thoát
+    if time.time() - float(state.get("ts") or 0) > STK_FLOW_TTL:
+        user_stk_state.pop(user.id, None)
+        await message.reply_text(
+            "⌛ Phiên nhập đã hết hạn. Hãy chọn lại <b>Liên Kết STK</b> hoặc <b>RÚT TIỀN</b> ở menu.",
+            parse_mode="HTML", reply_markup=get_main_keyboard(user.id),
+        )
+        return True
+
+    state["ts"] = time.time()
+    cancel_kb = stk_cancel_markup()
+
     if state.get("action") == "link":
-        # Định dạng mới: mb 57365 nguyen van a (tên chủ tài khoản được phép có dấu cách).
+        # Định dạng: mb 57365 nguyen van a (tên chủ tài khoản được phép có dấu cách).
         # Vẫn nhận định dạng cũ có dấu | để người dùng cũ không bị gián đoạn.
         if "|" in raw:
             parts = [x.strip() for x in raw.split("|", 2)]
@@ -2840,7 +2966,7 @@ async def handle_stk_user_input(update: Update, context) -> bool:
             await message.reply_text(
                 "Sai định dạng. Hãy gửi theo mẫu: <code>mb 57365 nguyen van a</code>\n"
                 "Chỉ cần tên ngân hàng + số tài khoản + tên chủ tài khoản, không cần mã BIN.",
-                parse_mode="HTML",
+                parse_mode="HTML", reply_markup=cancel_kb,
             )
             return True
         bank_input, account_number, account_name = parts
@@ -2849,14 +2975,20 @@ async def handle_stk_user_input(update: Update, context) -> bool:
             await message.reply_text(
                 "Tên/mã ngân hàng không hợp lệ. Ví dụ: <code>mb</code>, <code>vcb</code>, "
                 "<code>bidv</code>, <code>acb</code>, <code>tcb</code>.",
-                parse_mode="HTML",
+                parse_mode="HTML", reply_markup=cancel_kb,
             )
             return True
         if not re.fullmatch(r"[A-Za-z0-9]{4,19}", account_number):
-            await message.reply_text("Số tài khoản không hợp lệ. Hãy nhập từ 4–19 ký tự chữ hoặc số.")
+            await message.reply_text(
+                "Số tài khoản không hợp lệ. Hãy nhập từ 4–19 ký tự chữ hoặc số.",
+                reply_markup=cancel_kb,
+            )
             return True
         if not (2 <= len(account_name) <= 80) or any(ord(c) < 32 or c in "<>" for c in account_name):
-            await message.reply_text("Tên chủ tài khoản không hợp lệ. Vui lòng nhập 2–80 ký tự.")
+            await message.reply_text(
+                "Tên chủ tài khoản không hợp lệ. Vui lòng nhập 2–80 ký tự.",
+                reply_markup=cancel_kb,
+            )
             return True
         await db_query(
             "INSERT INTO withdraw_accounts (user_id,bank_code,account_number,account_name,updated_at) "
@@ -2878,15 +3010,34 @@ async def handle_stk_user_input(update: Update, context) -> bool:
         return True
 
     if state.get("action") == "amount":
+        min_wd, max_wd = cur_min_withdraw(), cur_max_withdraw()
         amount = _parse_money(raw)
         if amount is None:
-            await message.reply_text("Số tiền không hợp lệ. Hãy nhập số tiền bằng VND, ví dụ <code>50000</code>.", parse_mode="HTML")
+            await message.reply_text(
+                "Số tiền không hợp lệ. Hãy nhập số tiền bằng VND, ví dụ <code>50000</code>.",
+                parse_mode="HTML", reply_markup=cancel_kb,
+            )
             return True
-        if amount < MIN_WITHDRAW:
-            await message.reply_text(f"Số tiền rút tối thiểu là <b>{MIN_WITHDRAW:,}đ</b>.", parse_mode="HTML")
+        if amount < min_wd:
+            await message.reply_text(
+                f"Số tiền rút tối thiểu là <b>{min_wd:,}đ</b>. Vui lòng nhập lại.",
+                parse_mode="HTML", reply_markup=cancel_kb,
+            )
             return True
-        if amount > 2_000_000_000:
-            await message.reply_text("Số tiền vượt giới hạn hợp lệ.")
+        if amount > max_wd:
+            await message.reply_text(
+                f"Số tiền rút tối đa mỗi lệnh là <b>{max_wd:,}đ</b>. Vui lòng nhập lại.",
+                parse_mode="HTML", reply_markup=cancel_kb,
+            )
+            return True
+        bal_row = await db_query("SELECT balance FROM users WHERE user_id=%s", (user.id,), fetchone=True)
+        balance = int(bal_row[0]) if bal_row else 0
+        if amount > balance:
+            await message.reply_text(
+                f"{E['CROSS']} Số dư không đủ. Số dư hiện tại: <b>{balance:,}đ</b>.\n"
+                "Hãy nhập số nhỏ hơn hoặc bấm Thoát.",
+                parse_mode="HTML", reply_markup=cancel_kb,
+            )
             return True
         user_stk_state.pop(user.id, None)
         await _create_stk_withdraw_order(user, amount, context, message)
@@ -2990,17 +3141,96 @@ async def handle_stk_withdraw_callback(query, context, data: str) -> bool:
         if not is_stk_bot():
             await query.answer("Tính năng này chỉ có trong Bot STK.", show_alert=True)
             return True
-        user_stk_state[user.id] = {"action": "link"}
+        _stk_set_state(user.id, "link")
         await query.edit_message_text(
             f"{E['BANK']} <b>LIÊN KẾT TÀI KHOẢN NGÂN HÀNG</b>\n"
             "Gửi theo mẫu: <code>mb 57365 nguyen van a</code>\n"
             "Chỉ cần tên ngân hàng, số tài khoản và tên chủ tài khoản; không cần mã BIN.\n"
-            "Nhập <code>hủy</code> để thoát.", parse_mode="HTML",
+            "Bấm <b>❌ Thoát / Hủy</b> hoặc gõ <code>hủy</code> để thoát.", parse_mode="HTML",
+            reply_markup=stk_cancel_markup(),
         )
         return True
     if data == "stk_flow_cancel":
         user_stk_state.pop(user.id, None)
-        await query.edit_message_text("Đã hủy thao tác.")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        try:
+            await query.message.reply_text("✅ Đã thoát thao tác.", reply_markup=get_main_keyboard(user.id))
+        except Exception:
+            pass
+        return True
+
+    if data.startswith("stk_flow_wdcancel_"):
+        # Người dùng tự hủy lệnh rút đang chờ duyệt -> hoàn tiền ngay (chỉ khi lệnh còn "Chờ duyệt").
+        try:
+            order_id = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            return True
+
+        def cancel(cursor):
+            cursor.execute(
+                "SELECT user_id,amount,details,status FROM transactions "
+                "WHERE id=%s AND type='Rút Tiền STK' FOR UPDATE", (order_id,),
+            )
+            row = cursor.fetchone()
+            if not row or int(row[0]) != user.id:
+                return ("MISSING", 0)
+            target_id, amount, details_raw, status = row
+            if status != "Chờ duyệt":
+                return ("ALREADY", amount)
+            try:
+                details = json.loads(details_raw or "{}")
+            except Exception:
+                details = {"details": details_raw or ""}
+            details["note"] = "Người dùng tự hủy lệnh; đã hoàn tiền"
+            details["cancelled_at"] = get_now_str()
+            cursor.execute("UPDATE users SET balance=balance+%s WHERE user_id=%s", (amount, user.id))
+            cursor.execute(
+                "UPDATE transactions SET status='Đã hủy',details=%s WHERE id=%s",
+                (json.dumps(details, ensure_ascii=False), order_id),
+            )
+            return ("OK", amount)
+
+        status, amount = await db_transaction(cancel)
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        if status == "OK":
+            try:
+                await query.message.reply_text(
+                    f"{E['CHECK']} Đã hủy lệnh rút <b>#{order_id}</b>. "
+                    f"<b>{amount:,}đ</b> đã được hoàn lại số dư.", parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            # Báo admin để không chuyển khoản nhầm cho lệnh đã hủy.
+            for admin_id in order_admin_ids():
+                try:
+                    await context.bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"{E['WARN']} <b>LỆNH RÚT #{order_id} ĐÃ BỊ NGƯỜI DÙNG HỦY</b>\n"
+                            f"Người dùng: <code>{user.id}</code> · Số tiền: <b>{amount:,}đ</b>\n"
+                            "<b>Không chuyển khoản</b> cho lệnh này."
+                        ), parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        elif status == "ALREADY":
+            try:
+                await query.message.reply_text(
+                    f"{E['INFO']} Lệnh #{order_id} đã được admin xử lý, không thể hủy nữa.", parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                await query.message.reply_text("Không tìm thấy lệnh rút của bạn.")
+            except Exception:
+                pass
         return True
 
     if data.startswith("stk_withdraw_approve_"):
@@ -3185,9 +3415,10 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             db_user[6] if len(db_user) > 6 and db_user[6] else "Chưa xác minh"
         )
         invited_count = await get_valid_referrals_count(user.id)
+        stk_mode = is_stk_bot()
         res_withdraw = await db_query(
-            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE user_id=%s and type LIKE 'Mua Code%%' AND status='Thành công'",
-            (user.id,),
+            "SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE user_id=%s and type LIKE %s AND status='Thành công'",
+            (user.id, "Rút Tiền STK" if stk_mode else "Mua Code%"),
             fetchone=True,
         )
         total_withdraw = res_withdraw[0]
@@ -3198,8 +3429,17 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{E['PHONE']} <b>SĐT:</b> <code>{phone_str}</code>\n"
             f"{E['MONEY']} <b>Số dư:</b> <code>{balance:,}đ</code>\n"
             f"{E['ROCKET']} <b>Đã mời thành công:</b> <code>{invited_count}</code> người\n"
-            f"{E['CARD']} <b>Đã dùng mua Code:</b> <code>{total_withdraw:,}đ</code>"
+            f"{E['CARD']} <b>{'Đã rút thành công' if stk_mode else 'Đã dùng mua Code'}:</b> <code>{total_withdraw:,}đ</code>"
         )
+        if stk_mode:
+            acc = await get_withdraw_account(user.id)
+            if acc:
+                msg += (
+                    f"\n{E['BANK']} <b>STK nhận tiền:</b> <code>{_html.escape(acc[0])}</code> · "
+                    f"<code>{_html.escape(_mask_account_number(acc[1]))}</code>"
+                )
+            else:
+                msg += f"\n{E['BANK']} <b>STK nhận tiền:</b> <i>Chưa liên kết</i>"
         await message.reply_text(msg, parse_mode="HTML")
 
     elif text in ["Mời Bạn Bè", "🎁 Mời Bạn Bè"]:
@@ -3220,6 +3460,13 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         ref_link = f"https://t.me/{bot_username}?start={user.id}"
+        if is_stk_bot():
+            ref_tail = (
+                f"Rút tối thiểu: <b>{cur_min_withdraw():,}đ</b> · "
+                f"tối đa: <b>{cur_max_withdraw():,}đ</b> / lệnh"
+            )
+        else:
+            ref_tail = f"Giá mua Code: <b>{cur_code_price():,}đ</b>"
         msg = (
             f"{E['LOVE_FACE']} <b>CHƯƠNG TRÌNH MỜI BẠN BÈ</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -3228,7 +3475,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{E['INFO']} <b>Thể lệ nhận thưởng:</b>\n"
             f"• {E['MONEY_FLY']} Nhận ngay: <b>+{cur_ref_reward():,}đ</b> / lượt mời thành công.\n"
             f"• {E['RIGHT']} Bạn bè phải hoàn tất các bước xác minh theo yêu cầu hệ thống.\n"
-            f"• {E['TOP']} Giá mua Code: <b>{cur_code_price():,}đ</b>"
+            f"• {E['TOP']} {ref_tail}"
         )
         await message.reply_text(msg, parse_mode="HTML")
 
@@ -3319,7 +3566,7 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             msg += (
                 f"{icon} <b>{tx_type}</b>: <code>{amount:,}đ</code>\n"
-                f"{E['SHIELD']} Chi tiết: <code>{_html.escape(str(details or 'Không có'))}</code>\n"
+                f"{E['SHIELD']} Chi tiết: <code>{_html.escape(_fmt_tx_details(tx_type, details))}</code>\n"
                 f"{E['HOURGLASS']} Thời gian: <code>{created_at}</code>\n"
                 "----------------------------------\n"
             )
@@ -3346,16 +3593,19 @@ async def menu_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         if pending:
             await message.reply_text(
-                f"{E['HOURGLASS']} Bạn đang có lệnh rút <b>#{pending[0]}</b> chờ admin duyệt.", parse_mode="HTML"
+                f"{E['HOURGLASS']} Bạn đang có lệnh rút <b>#{pending[0]}</b> chờ admin duyệt.\n"
+                "Muốn rút số khác, hãy hủy lệnh này rồi tạo lại.", parse_mode="HTML",
+                reply_markup=_stk_wd_cancel_markup(pending[0]),
             )
             return
-        user_stk_state[user.id] = {"action": "amount"}
+        _stk_set_state(user.id, "amount")
         await message.reply_text(
             f"{E['MONEY']} <b>TẠO LỆNH RÚT TIỀN</b>\n"
             f"Số dư khả dụng: <b>{int(db_user[1]):,}đ</b>\n"
-            f"Tối thiểu: <b>{MIN_WITHDRAW:,}đ</b>\n\n"
+            f"Tối thiểu: <b>{cur_min_withdraw():,}đ</b> · Tối đa: <b>{cur_max_withdraw():,}đ</b> / lệnh\n\n"
             "Nhập số tiền muốn rút (VND). Tiền sẽ được tạm giữ khi gửi lệnh và hoàn lại nếu admin từ chối.\n"
-            "Nhập <code>hủy</code> để thoát.", parse_mode="HTML",
+            "Bấm <b>❌ Thoát / Hủy</b> hoặc gõ <code>hủy</code> để thoát.", parse_mode="HTML",
+            reply_markup=stk_cancel_markup(),
         )
 
     elif text in ["Rút Code", "💳 Rút Code", "Rút Tiền", "💳 Rút Tiền"] and not is_stk_bot():
@@ -4387,6 +4637,9 @@ ADMIN_PAGES = [
             "• <b>/txlog</b> – 20 giao dịch gần nhất của user\n"
             "• <b>/txfull</b> – toàn bộ lịch sử giao dịch của user\n"
             "• <b>/wdpending</b> – xem lại lệnh rút STK đang chờ (Bot STK)\n"
+            "• <b>/wdlimits</b> – xem min / max rút tiền  |  <b>/setminwd</b> – đặt rút tối thiểu  |  <b>/setmaxwd</b> – đặt rút tối đa (Bot STK)\n"
+            "• <b>/wdstats</b> – thống kê lệnh rút  |  <b>/wdhistory</b> – 20 lệnh rút gần nhất (Bot STK)\n"
+            "• <b>/getbank</b> – xem STK đã liên kết của user  |  <b>/unlinkbank</b> – gỡ STK của user (Bot STK)\n"
             "• <b>/zerobal</b> – ⚠️ đưa số dư MỌI user về 0"
         ),
         "items": [
@@ -4396,6 +4649,13 @@ ADMIN_PAGES = [
             ("/txlog", "i", "txlog", "CARD"),
             ("/txfull", "i", "txfull", "SCALE"),
             ("/wdpending", "r", "wdpending", "INBOX"),
+            ("/wdlimits", "r", "wdlimits", "SCALE"),
+            ("/setminwd", "i", "setminwd", "MONEY2"),
+            ("/setmaxwd", "i", "setmaxwd", "MONEY_FLY"),
+            ("/wdstats", "r", "wdstats", "TOP2"),
+            ("/wdhistory", "r", "wdhistory", "CARD"),
+            ("/getbank", "i", "getbank", "BANK"),
+            ("/unlinkbank", "i", "unlinkbank", "TRASH"),
             ("/zerobal", "c", "zerobal", "ALERT"),
         ],
     },
@@ -4567,6 +4827,10 @@ ADMIN_INPUT_PROMPTS = {
     "upprice": "Nhập số tiền muốn <b>TĂNG</b> giá (VD: <code>500</code>):",
     "downprice": "Nhập số tiền muốn <b>GIẢM</b> giá (VD: <code>500</code>):",
     "setref": "Nhập số tiền thưởng <b>mỗi 1 bạn bè mời thành công</b> (VD: <code>15000</code>):",
+    "setminwd": "Nhập số tiền <b>rút TỐI THIỂU</b> mới (VD: <code>20000</code>):",
+    "setmaxwd": "Nhập số tiền <b>rút TỐI ĐA / 1 lệnh</b> mới (VD: <code>5000000</code>):",
+    "getbank": "Nhập <b>USER_ID</b> cần xem tài khoản ngân hàng đã liên kết:",
+    "unlinkbank": "Nhập <b>USER_ID</b> cần gỡ liên kết tài khoản ngân hàng:",
     "setcodelink": "Nhập <b>link Nhập Code</b> mới (VD: <code>https://t.me/ten_bot_game</code> hoặc <code>@ten_bot_game</code>).\n<i>Gõ <code>macdinh</code> để quay về link mặc định.</i>",
     "setsupportgroup": "Nhập <b>@nhóm hỗ trợ chính thức</b> mới (VD: <code>@nhom_ho_tro</code> hoặc <code>https://t.me/nhom_ho_tro</code>).\n<i>Gõ <code>macdinh</code> để quay về mặc định.</i>",
     "setsupportadmin": "Nhập <b>@admin hỗ trợ</b> mới (VD: <code>@ten_admin</code>, link <code>https://t.me/ten_admin</code> hoặc ID số).\n<i>Gõ <code>macdinh</code> để quay về mặc định (chủ bot).</i>",
@@ -4608,6 +4872,7 @@ admin_menu_page = _Scoped("admin_menu_page", dict)
 ADMIN_PERMS = _Scoped("admin_perms", dict)  # admin_id -> {perm_key: bool}
 
 DANGEROUS_CMDS = {
+    "setminwd", "setmaxwd",   # đổi hạn mức rút tiền: mặc định chỉ admin chính (có thể mở cho admin phụ)
     "clearstock", "zerobal", "scanbio",
     "resetverify", "wipeall", "clearallgroup",
 }
@@ -6690,6 +6955,169 @@ async def admin_commands(
                     )
                 await asyncio.sleep(0.12)
 
+        elif cmd in (
+            "/wdlimits", "/setminwd", "/setmaxwd", "/wdstats", "/wdhistory", "/getbank", "/unlinkbank",
+        ):
+            if not is_stk_bot():
+                await message.reply_text("Lệnh này chỉ dùng trong Bot STK.")
+                return
+            if cmd in ("/wdstats", "/wdhistory", "/getbank", "/unlinkbank") and not perm_allowed(user_id, PERM_ORDERS):
+                await message.reply_text("Bạn không có quyền xem và xử lý lệnh rút tiền.")
+                return
+
+            if cmd == "/wdlimits":
+                await message.reply_text(
+                    f"{E['MONEY']} <b>HẠN MỨC RÚT TIỀN</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"• Tối thiểu: <b>{cur_min_withdraw():,}đ</b>\n"
+                    f"• Tối đa / lệnh: <b>{cur_max_withdraw():,}đ</b>\n\n"
+                    f"{E['INFO']} Đổi: <code>/setminwd SỐ_TIỀN</code> · <code>/setmaxwd SỐ_TIỀN</code>\n"
+                    "Mục <b>Mời Bạn Bè</b> và <b>RÚT TIỀN</b> của người dùng tự cập nhật theo.",
+                    parse_mode="HTML",
+                )
+
+            elif cmd in ("/setminwd", "/setmaxwd"):
+                val = _parse_money(args[0]) if args else None
+                if val is None:
+                    await message.reply_text(
+                        f"{E['WARN']} <b>Cú pháp:</b> <code>{cmd} SỐ_TIỀN</code> (số nguyên lớn hơn 0)\n"
+                        f"VD: <code>{cmd} {'20000' if cmd == '/setminwd' else '5000000'}</code>",
+                        parse_mode="HTML",
+                    )
+                    return
+                if val > STK_ABS_MAX_WITHDRAW:
+                    await message.reply_text(
+                        f"{E['CROSS']} Số tiền quá lớn (tối đa <code>{STK_ABS_MAX_WITHDRAW:,}đ</code>).",
+                        parse_mode="HTML",
+                    )
+                    return
+                if cmd == "/setminwd":
+                    if val > cur_max_withdraw():
+                        await message.reply_text(
+                            f"{E['CROSS']} Rút tối thiểu không được lớn hơn rút tối đa hiện tại "
+                            f"(<code>{cur_max_withdraw():,}đ</code>). Hãy tăng tối đa trước bằng <code>/setmaxwd</code>.",
+                            parse_mode="HTML",
+                        )
+                        return
+                    old_val = cur_min_withdraw()
+                    await save_withdraw_limit("min_withdraw", val)
+                    label = "RÚT TỐI THIỂU"
+                else:
+                    if val < cur_min_withdraw():
+                        await message.reply_text(
+                            f"{E['CROSS']} Rút tối đa không được nhỏ hơn rút tối thiểu hiện tại "
+                            f"(<code>{cur_min_withdraw():,}đ</code>). Hãy giảm tối thiểu trước bằng <code>/setminwd</code>.",
+                            parse_mode="HTML",
+                        )
+                        return
+                    old_val = cur_max_withdraw()
+                    await save_withdraw_limit("max_withdraw", val)
+                    label = "RÚT TỐI ĐA / LỆNH"
+                await message.reply_text(
+                    f"{E['CHECK2']} <b>ĐÃ CẬP NHẬT {label}!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"{E['MONEY']} Cũ: <code>{old_val:,}đ</code>\n"
+                    f"{E['MONEY_FLY']} Mới: <b><code>{val:,}đ</code></b>\n\n"
+                    f"Hiện tại: tối thiểu <b>{cur_min_withdraw():,}đ</b> · tối đa <b>{cur_max_withdraw():,}đ</b>.\n"
+                    f"{E['INFO']} Áp dụng cho lệnh rút tạo từ bây giờ; lệnh đang chờ duyệt không đổi.",
+                    parse_mode="HTML",
+                )
+
+            elif cmd == "/wdstats":
+                rows = await db_query(
+                    "SELECT status, COUNT(*), COALESCE(SUM(amount),0) FROM transactions "
+                    "WHERE type='Rút Tiền STK' GROUP BY status",
+                    fetchall=True,
+                ) or []
+                linked = await db_query("SELECT COUNT(*) FROM withdraw_accounts", fetchone=True)
+                by = {r[0]: (int(r[1]), int(r[2])) for r in rows}
+                lines = []
+                for st, icon in (
+                    ("Chờ duyệt", E["HOURGLASS"]), ("Thành công", E["CHECK"]),
+                    ("Đã từ chối", E["CROSS"]), ("Đã hủy", E["WARN"]), ("Đã hoàn tiền", E["REFRESH"]),
+                ):
+                    if st in by:
+                        c, t = by[st]
+                        lines.append(f"{icon} {st}: <b>{c:,}</b> lệnh · <b>{t:,}đ</b>")
+                await message.reply_text(
+                    f"{E['TOP2']} <b>THỐNG KÊ RÚT TIỀN STK</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    + ("\n".join(lines) if lines else "Chưa có lệnh rút nào.")
+                    + f"\n\n{E['BANK']} Số user đã liên kết STK: <b>{int(linked[0]) if linked else 0:,}</b>\n"
+                    f"{E['MONEY']} Hạn mức: <b>{cur_min_withdraw():,}đ</b> – <b>{cur_max_withdraw():,}đ</b> / lệnh",
+                    parse_mode="HTML",
+                )
+
+            elif cmd == "/wdhistory":
+                uid_filter = int(args[0]) if args and str(args[0]).isdigit() else None
+                if uid_filter:
+                    rows = await db_query(
+                        "SELECT id,user_id,amount,status,created_at FROM transactions "
+                        "WHERE type='Rút Tiền STK' AND user_id=%s ORDER BY id DESC LIMIT 20",
+                        (uid_filter,), fetchall=True,
+                    ) or []
+                else:
+                    rows = await db_query(
+                        "SELECT id,user_id,amount,status,created_at FROM transactions "
+                        "WHERE type='Rút Tiền STK' ORDER BY id DESC LIMIT 20",
+                        fetchall=True,
+                    ) or []
+                if not rows:
+                    await message.reply_text("Chưa có lệnh rút nào.")
+                    return
+                out = f"{E['INBOX']} <b>20 LỆNH RÚT STK GẦN NHẤT</b>" + (f" của <code>{uid_filter}</code>" if uid_filter else "") + "\n━━━━━━━━━━━━━━━━━━\n"
+                for oid, tuid, amt, st, created in rows:
+                    icon = E["CHECK"] if st == "Thành công" else (E["HOURGLASS"] if st == "Chờ duyệt" else E["CROSS"])
+                    out += (
+                        f"{icon} <code>#{oid}</code> · <code>{tuid}</code> · <b>{int(amt):,}đ</b> · {_html.escape(str(st))}\n"
+                        f"    <i>{_html.escape(str(created or ''))}</i>\n"
+                    )
+                await message.reply_text(out, parse_mode="HTML")
+
+            else:  # /getbank, /unlinkbank
+                if not args or not str(args[0]).isdigit():
+                    await message.reply_text(
+                        f"{E['WARN']} <b>Cú pháp:</b> <code>{cmd} USER_ID</code>", parse_mode="HTML",
+                    )
+                    return
+                target = int(args[0])
+                acc = await get_withdraw_account(target)
+                if cmd == "/getbank":
+                    if not acc:
+                        await message.reply_text(f"User <code>{target}</code> chưa liên kết tài khoản ngân hàng.", parse_mode="HTML")
+                        return
+                    urow = await db_query("SELECT balance, username FROM users WHERE user_id=%s", (target,), fetchone=True)
+                    await message.reply_text(
+                        f"{E['BANK']} <b>TÀI KHOẢN NHẬN TIỀN</b> của <code>{target}</code>\n"
+                        f"Username: @{_html.escape((urow[1] if urow and urow[1] else 'Không có'))}\n"
+                        f"Số dư: <b>{int(urow[0]) if urow else 0:,}đ</b>\n"
+                        f"Ngân hàng: <code>{_html.escape(acc[0])}</code>\n"
+                        f"Số tài khoản: <code>{_html.escape(acc[1])}</code>\n"
+                        f"Chủ tài khoản: <b>{_html.escape(acc[2])}</b>",
+                        parse_mode="HTML",
+                    )
+                else:
+                    if not acc:
+                        await message.reply_text(f"User <code>{target}</code> chưa liên kết tài khoản ngân hàng.", parse_mode="HTML")
+                        return
+                    await db_query("DELETE FROM withdraw_accounts WHERE user_id=%s", (target,), commit=True)
+                    user_stk_state.pop(target, None)
+                    await message.reply_text(
+                        f"{E['CHECK2']} Đã gỡ liên kết STK của <code>{target}</code> "
+                        f"({_html.escape(acc[0])} · {_html.escape(_mask_account_number(acc[1]))}).\n"
+                        "Lệnh rút đang chờ duyệt (nếu có) vẫn giữ nguyên thông tin lúc tạo lệnh.",
+                        parse_mode="HTML",
+                    )
+                    try:
+                        await context.bot.send_message(
+                            chat_id=target,
+                            text=f"{E['WARN']} Admin đã gỡ liên kết tài khoản ngân hàng của bạn. "
+                                 "Hãy chọn <b>Liên Kết STK</b> để liên kết lại trước khi rút tiền.",
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+
         elif cmd == "/wipeall":
             await db_query(
                 "TRUNCATE TABLE users, transactions, code_stock, code_deleted_log, withdraw_accounts RESTART IDENTITY",
@@ -6941,6 +7369,15 @@ async def admin_commands(
             )
 
         elif cmd == "/price":
+            if is_stk_bot():
+                await message.reply_text(
+                    f"{E['MONEY']} <b>Hạn mức rút tiền hiện tại</b>\n"
+                    f"• Tối thiểu: <code>{cur_min_withdraw():,}đ</code> (đổi: <code>/setminwd</code>)\n"
+                    f"• Tối đa / lệnh: <code>{cur_max_withdraw():,}đ</code> (đổi: <code>/setmaxwd</code>)\n"
+                    f"{E['MONEY_FLY']} Thưởng mời bạn bè: <code>{cur_ref_reward():,}đ</code> (đổi: <code>/setref</code>)",
+                    parse_mode="HTML",
+                )
+                return
             await message.reply_text(
                 f"{E['MONEY']} <b>Giá code hiện tại:</b> <code>{cur_code_price():,}đ</code>\n"
                 f"{E['INFO']} Đổi giá: <code>/setprice</code> · <code>/upprice</code> · <code>/downprice</code>\n"
@@ -7124,6 +7561,70 @@ MENU_BUTTON_TEXTS = (
     "Link Game",
     "Menu",
 )
+
+
+async def user_cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/cancel, /huy: thoát mọi bước nhập đang dở (liên kết STK, nhập số tiền rút...)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or update.effective_chat.type != "private":
+        return
+    user_stk_state.pop(user.id, None)
+    user_withdraw_state.pop(user.id, None)
+    await msg.reply_text("✅ Đã thoát thao tác hiện tại.", reply_markup=get_main_keyboard(user.id))
+
+
+async def stk_mybank_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/mybank: xem STK đã liên kết (Bot STK)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or update.effective_chat.type != "private":
+        return
+    if not is_stk_bot():
+        await msg.reply_text("Lệnh này chỉ dùng trong Bot STK.")
+        return
+    acc = await get_withdraw_account(user.id)
+    if not acc:
+        await msg.reply_text(
+            f"{E['WARN']} Bạn chưa liên kết tài khoản ngân hàng.", parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("LIÊN KẾT STK", callback_data="stk_link_start")]]),
+        )
+        return
+    await msg.reply_text(
+        f"{E['BANK']} <b>TÀI KHOẢN NHẬN TIỀN ĐÃ LIÊN KẾT</b>\n"
+        f"Ngân hàng: <code>{_html.escape(acc[0])}</code>\n"
+        f"Số tài khoản: <code>{_html.escape(_mask_account_number(acc[1]))}</code>\n"
+        f"Chủ tài khoản: <b>{_html.escape(acc[2])}</b>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Đổi STK", callback_data="stk_link_start")]]),
+    )
+
+
+async def stk_wdinfo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/wdinfo: xem hạn mức rút, số dư và lệnh rút đang chờ (Bot STK)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or update.effective_chat.type != "private":
+        return
+    if not is_stk_bot():
+        await msg.reply_text("Lệnh này chỉ dùng trong Bot STK.")
+        return
+    row = await db_query("SELECT balance FROM users WHERE user_id=%s", (user.id,), fetchone=True)
+    pending = await db_query(
+        "SELECT id,amount FROM transactions WHERE user_id=%s AND type='Rút Tiền STK' AND status='Chờ duyệt' LIMIT 1",
+        (user.id,), fetchone=True,
+    )
+    text = (
+        f"{E['MONEY']} <b>THÔNG TIN RÚT TIỀN</b>\n"
+        f"Số dư: <b>{int(row[0]) if row else 0:,}đ</b>\n"
+        f"Rút tối thiểu: <b>{cur_min_withdraw():,}đ</b>\n"
+        f"Rút tối đa / lệnh: <b>{cur_max_withdraw():,}đ</b>"
+    )
+    markup = None
+    if pending:
+        text += f"\n\n{E['HOURGLASS']} Lệnh đang chờ duyệt: <b>#{pending[0]}</b> ({int(pending[1]):,}đ)"
+        markup = _stk_wd_cancel_markup(pending[0])
+    await msg.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
 async def text_message_dispatcher(
@@ -7646,6 +8147,7 @@ async def post_init(application: Application) -> None:
     await init_admin_perms()
     await load_code_price()
     await load_ref_reward()
+    await load_withdraw_limits()
     await load_game_links()
     if not miniapp_url_is_https():
         warn = (
@@ -7808,6 +8310,9 @@ def register_child_handlers(app):
     register_system_gate(app)
 
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler(["cancel", "huy"], user_cancel_command))
+    app.add_handler(CommandHandler("mybank", stk_mybank_command))
+    app.add_handler(CommandHandler("wdinfo", stk_wdinfo_command))
     app.add_handler(CommandHandler("settings", admin_menu_command))
     app.add_handler(CommandHandler("admin", adm_panel_command))
     app.add_handler(CommandHandler("addadmin", addadmin_command))
@@ -7857,6 +8362,7 @@ def register_child_handlers(app):
         "checkgroup", "checkadmin", "clearallgroup", "price", "setprice",
         "upprice", "downprice", "ref", "setref", "gamelinks", "setcodelink", "setroomlink",
         "supportinfo", "setsupportgroup", "setsupportadmin", "wdpending",
+        "wdlimits", "setminwd", "setmaxwd", "wdstats", "wdhistory", "getbank", "unlinkbank",
     ]
     for command in admin_cmds:
         app.add_handler(CommandHandler(command, admin_commands))
