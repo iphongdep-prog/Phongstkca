@@ -588,18 +588,33 @@ logger = logging.getLogger(__name__)
 db_pool = None
 
 
+_pool_lock = threading.Lock()
+
+
 def get_pool():
     global db_pool
     if db_pool is None:
-        if not DATABASE_URL:
-            raise RuntimeError("Chưa cấu hình DATABASE_URL.")
-        db_pool = _ScopedPool(ConnectionPool(
-            DATABASE_URL,
-            min_size=2,
-            max_size=int(os.getenv("DB_POOL_MAX", "20")),
-            kwargs={"row_factory": tuple_row, "prepare_threshold": None},
-            open=True,
-        ))
+        with _pool_lock:
+            if db_pool is None:
+                if not DATABASE_URL:
+                    raise RuntimeError("Chưa cấu hình DATABASE_URL.")
+                pool_kwargs = dict(
+                    min_size=2,
+                    max_size=int(os.getenv("DB_POOL_MAX", "20")),
+                    max_idle=300,
+                    max_lifetime=1800,
+                    timeout=30,
+                    kwargs={
+                        "row_factory": tuple_row, "prepare_threshold": None,
+                        "keepalives": 1, "keepalives_idle": 30,
+                        "keepalives_interval": 10, "keepalives_count": 5,
+                    },
+                    open=True,
+                )
+                chk = getattr(ConnectionPool, "check_connection", None)  # psycopg_pool >= 3.2
+                if chk is not None:
+                    pool_kwargs["check"] = chk
+                db_pool = _ScopedPool(ConnectionPool(DATABASE_URL, **pool_kwargs))
     return db_pool
 
 
@@ -780,6 +795,14 @@ def _init_db_sync():
                     token TEXT PRIMARY KEY,
                     user_id BIGINT NOT NULL,
                     created_ts BIGINT NOT NULL
+                )
+            """)
+            # Lưu người mời tạm thời khi user bị chặn ở bước "tham gia nhóm hệ thống".
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pending_refs (
+                    user_id BIGINT PRIMARY KEY,
+                    referrer_id BIGINT NOT NULL,
+                    created_at BIGINT NOT NULL
                 )
             """)
             # Tài khoản nhận tiền riêng cho từng user trong từng bot con.
@@ -2041,6 +2064,24 @@ async def _bot_channels_missing(bot, user_id: int):
         return []
 
 
+async def save_pending_ref(user_id: int, ref_id: int):
+    await db_query(
+        "INSERT INTO pending_refs (user_id, referrer_id, created_at) VALUES (%s,%s,%s) "
+        "ON CONFLICT (user_id) DO UPDATE SET referrer_id=EXCLUDED.referrer_id, created_at=EXCLUDED.created_at",
+        (user_id, ref_id, int(time.time())), commit=True,
+    )
+
+
+async def pop_pending_ref(user_id: int):
+    row = await db_query(
+        "DELETE FROM pending_refs WHERE user_id=%s RETURNING referrer_id, created_at",
+        (user_id,), fetchone=True, commit=True,
+    )
+    if row and time.time() - int(row[1]) <= 3 * 86400:
+        return int(row[0])
+    return None
+
+
 async def sys_group_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Chạy TRƯỚC mọi handler (group -2) ở bot mẹ và MỌI bot con: chưa tham gia đủ nhóm hệ thống
     thì chỉ hiện nhắc tham gia và chặn mọi thao tác khác."""
@@ -2058,6 +2099,15 @@ async def sys_group_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     missing = await get_missing_system_groups(user.id)
     if not missing:
         return
+    msg0 = update.message
+    if msg0 and msg0.text and msg0.text.startswith("/start"):
+        p = msg0.text.split()
+        c0 = CUR.get()
+        if len(p) > 1 and p[1].isdigit() and c0 is not None and c0.kind == "child":
+            try:
+                await save_pending_ref(user.id, int(p[1]))
+            except Exception:
+                logger.exception("Không lưu được referrer tạm")
     now = time.time()
     if now - _sys_prompt_ts.get(user.id, 0) >= 3:
         _sys_prompt_ts[user.id] = now
@@ -2222,33 +2272,43 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    referrer_id = None
-    if not db_user:
-        if context.args:
-            try:
-                ref_id = int(context.args[0])
-                if ref_id != user.id:
-                    ref_exists = await db_query(
-                        "SELECT user_id FROM users WHERE user_id=%s",
-                        (ref_id,),
-                        fetchone=True,
-                    )
-                    if ref_exists:
-                        referrer_id = ref_id
-            except (ValueError, TypeError):
-                pass
+    ref_candidate = None
+    if context.args:
+        try:
+            ref_candidate = int(context.args[0])
+        except (ValueError, TypeError):
+            pass
+    saved_ref = await pop_pending_ref(user.id)
+    if ref_candidate is None:
+        ref_candidate = saved_ref
 
+    async def _valid_ref(rid):
+        if not rid or rid == user.id:
+            return None
+        r = await db_query("SELECT user_id FROM users WHERE user_id=%s", (rid,), fetchone=True)
+        return rid if r else None
+
+    if not db_user:
+        referrer_id = await _valid_ref(ref_candidate)
         await db_query(
-            "INSERT INTO users (user_id, username, balance, referrer_id, joined_at) VALUES (%s, %s, 0, %s, %s) ON CONFLICT (user_id) DO NOTHING",
+            "INSERT INTO users (user_id, username, balance, referrer_id, joined_at) "
+            "VALUES (%s, %s, 0, %s, %s) ON CONFLICT (user_id) DO NOTHING",
             (user.id, user.username or "", referrer_id, get_now_str()),
             commit=True,
         )
     else:
         await db_query(
             "UPDATE users SET username=%s WHERE user_id=%s",
-            (user.username or "", user.id),
-            commit=True,
+            (user.username or "", user.id), commit=True,
         )
+        # User đã lỡ được tạo (bấm menu trước), chưa có người mời và chưa xác minh gì
+        if ref_candidate and not db_user[2] and not db_user[3]:
+            rid = await _valid_ref(ref_candidate)
+            if rid:
+                await db_query(
+                    "UPDATE users SET referrer_id=%s WHERE user_id=%s AND referrer_id IS NULL",
+                    (rid, user.id), commit=True,
+                )
 
     await proceed_next_verification(update.message, context, user)
 
@@ -2592,6 +2652,7 @@ async def finalize_user_registration(user, context: ContextTypes.DEFAULT_TYPE):
         try:
 
             def reward_referrer(cursor):
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", (int(user.id),))
                 detail_exact = f"Mời {user.id}"
                 cursor.execute(
                     "SELECT id FROM transactions WHERE user_id=%s AND type='Thưởng Mời Bạn' AND details=%s",
@@ -7666,6 +7727,9 @@ async def clear_admin_state_handler(
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    if isinstance(context.error, (NetworkError, TimedOut, RetryAfter)):
+        logger.warning("Lỗi mạng Telegram (bỏ qua): %s", context.error)
+        return
     logger.error("Exception khi xử lý update: %s", context.error, exc_info=context.error)
     try:
         if (
@@ -8374,7 +8438,9 @@ def register_child_handlers(app):
 
 def build_child_app(ctx):
     """Tạo Application cho 1 bot con; mọi handler chạy trong ngữ cảnh (DB/RAM/cấu hình) của bot đó."""
-    app = Application.builder().token(ctx.token).build()
+    app = (Application.builder().token(ctx.token)
+           .connect_timeout(15).read_timeout(20).write_timeout(20).pool_timeout(20)
+           .build())
     register_child_handlers(app)
     for group in app.handlers.values():
         for h in group:
@@ -9369,7 +9435,9 @@ async def m_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_mother_app():
-    app = Application.builder().token(MOTHER_TOKEN).build()
+    app = (Application.builder().token(MOTHER_TOKEN)
+           .connect_timeout(15).read_timeout(20).write_timeout(20).pool_timeout(20)
+           .build())
     # Group -2: ai dùng bot mẹ (kể cả người tạo bot con) cũng phải tham gia nhóm hệ thống
     register_system_gate(app)
     app.add_handler(CommandHandler("checksys", m_checksys_cmd))
