@@ -1926,17 +1926,43 @@ async def handle_captcha_input(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if user_input.strip().upper() == pending["code"]:
         pending_captcha_users.pop(user_id, None)
-        await db_query(
-            "UPDATE users SET captcha_verified=1 WHERE user_id=%s",
-            (user_id,),
-            commit=True,
-        )
-        await message.reply_text(
-            f"{E['CHECK']} Xác minh Captcha thành công!\n\n"
-            f"{E['HOURGLASS']} Đang kiểm tra điều kiện tiếp theo...",
-            parse_mode="HTML",
-        )
-        await proceed_next_verification(message, context, user)
+        try:
+            await db_query(
+                "UPDATE users SET captcha_verified=1 WHERE user_id=%s",
+                (user_id,),
+                commit=True,
+            )
+        except Exception:
+            logger.exception("Lỗi lưu captcha_verified cho user %s (thử lại)", user_id)
+            await asyncio.sleep(0.5)
+            await db_query(
+                "UPDATE users SET captcha_verified=1 WHERE user_id=%s",
+                (user_id,),
+                commit=True,
+            )
+        try:
+            await message.reply_text(
+                f"{E['CHECK']} Xác minh Captcha thành công!\n\n"
+                f"{E['HOURGLASS']} Đang kiểm tra điều kiện tiếp theo...",
+                parse_mode="HTML",
+            )
+        except Exception:
+            logger.exception("Không gửi được tin 'Captcha thành công' cho user %s", user_id)
+            try:
+                await message.reply_text("✅ Xác minh Captcha thành công! Đang kiểm tra điều kiện tiếp theo...")
+            except Exception:
+                pass
+        try:
+            await proceed_next_verification(message, context, user)
+        except Exception:
+            # Captcha đã được lưu là đạt -> không bắt người dùng làm lại, chỉ cần /start
+            logger.exception("Lỗi ở bước sau captcha của user %s", user_id)
+            try:
+                await message.reply_text(
+                    "⚠️ Captcha đã đạt nhưng có lỗi nhỏ ở bước tiếp theo. Vui lòng bấm /start để tiếp tục."
+                )
+            except Exception:
+                pass
         return True
 
     pending["attempts"] += 1
